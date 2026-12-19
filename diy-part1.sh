@@ -111,6 +111,12 @@ else
   echo "::warning::luci-app-mwan3 nftables 版拉取失败，将回退 feed 版"
 fi
 
+# ---- pon-control Rust 工具链修复：优先 rustup cargo（std 在 rustup 里）----
+for _mk in $(find feeds -maxdepth 4 -path '*rtl9617c-pon-control/Makefile' 2>/dev/null); do
+  sed -i 's|^RTL9617C_CARGO?=.*|RTL9617C_CARGO?=$(HOME)/.cargo/bin/cargo|' "$_mk"
+  echo "pon-control cargo 改走 rustup: $_mk"
+done
+
 if [ "$MODE" = "none" ] || [ -z "$MODE" ]; then
   echo "未启用可选插件（主题兜底已处理）"
   exit 0
