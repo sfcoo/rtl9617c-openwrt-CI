@@ -85,6 +85,32 @@ else
   echo "检测到上游 Argon 主题，保持 Argon 为默认"
 fi
 
+# ---- mwan3 nftables 版（dl12345，替代 feed 的 iptables 版）----
+for _pkg in mwan3 luci-app-mwan3; do
+  for _d in $(find package/feeds -maxdepth 3 -name "$_pkg" 2>/dev/null); do
+    if [ -L "$_d" ]; then rm -f "$_d"; else rm -rf "$_d"; fi
+    echo "移除 feed 旧版 $_pkg: $_d"
+  done
+done
+_tmp_mwan3="$(mktemp -d)/mwan3"
+if clone "https://github.com/dl12345/mwan3" "$_tmp_mwan3" "openwrt-25.12" && [ -f "$_tmp_mwan3/Makefile" ]; then
+  rm -rf "$PKG_DIR/mwan3"
+  cp -r "$_tmp_mwan3" "$PKG_DIR/mwan3"
+  rm -rf "$PKG_DIR/mwan3/.git" "$PKG_DIR/mwan3/.github"
+  echo "✅ mwan3 nftables 版 -> $PKG_DIR/mwan3"
+else
+  echo "::warning::mwan3 nftables 版拉取失败，将回退 feed 版"
+fi
+_tmp_luci_mwan3="$(mktemp -d)/luci-app-mwan3"
+if clone "https://github.com/dl12345/luci-app-mwan3" "$_tmp_luci_mwan3" "openwrt-25.12" && [ -f "$_tmp_luci_mwan3/Makefile" ]; then
+  rm -rf "$PKG_DIR/luci-app-mwan3"
+  cp -r "$_tmp_luci_mwan3" "$PKG_DIR/luci-app-mwan3"
+  rm -rf "$PKG_DIR/luci-app-mwan3/.git" "$PKG_DIR/luci-app-mwan3/.github"
+  echo "✅ luci-app-mwan3 nftables 版 -> $PKG_DIR/luci-app-mwan3"
+else
+  echo "::warning::luci-app-mwan3 nftables 版拉取失败，将回退 feed 版"
+fi
+
 if [ "$MODE" = "none" ] || [ -z "$MODE" ]; then
   echo "未启用可选插件（主题兜底已处理）"
   exit 0
