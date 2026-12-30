@@ -1,28 +1,39 @@
 #!/bin/bash
 # ================================================================
-# diy-part1.sh —— 拉取可选 LuCI 插件到 package/custom
-# 运行目录：上游源码根目录；时机：feeds install 之后、加载 .config / defconfig 之前
+# diy-part1.sh —— 源码准备阶段：打补丁 + 注入外部包
 #
-# 由 workflow 的 plugins 输入注入 DIY_PLUGINS：
-#   none   —— 不拉任何插件（默认，最安全）
-#   common —— passwall / smartdns / mosdns / taskplan / nikki / fluent
-#   all    —— 下表全部插件
-#   也可直接填空格分隔的包名，例如 "luci-app-tailscale luci-app-openclash"
+# 运行时机：feeds install 之后、defconfig 之前；工作目录 = 源码根目录。
+# 由 workflow 的 plugins 输入注入 DIY_PLUGINS，共四种取值：
+#   none（默认）   ttyd 补丁 + xxstyle 主题 + IPTV 依赖 + ZMesh 套件
+#   common        above + KMS(vlmcsd) + lumen + lucky（前端 + 后端）
+#   all           above + ddns-go + PLUGINS 表全部插件及其后端依赖
+#   <包名列表>     始终层 + 显式指定的插件（空格分隔，如 "luci-app-tailscale"）
 #
-# ⚠ 拉进 package/custom 只是让包可被索引；还需要把
-#   CONFIG_PACKAGE_<包名>=y 写进 configs/common.config 才会真正编译。
-# ⚠ 源码树/feeds 已有同名包时会跳过，避免 package index 出现重复包。
+# 【关键约定】外部包要真正装进固件必须同时满足：
+#   1) 拷进已注册 feed 并建 package/feeds/<feed>/<pkg> 符号链接，
+#      否则 apk 索引（PACKAGE_SUBDIRS）扫不到 —— package/custom 不在扫描列表；
+#   2) configs/*.config 中存在对应的 CONFIG_PACKAGE_<包名>=y。
+#   另注：./scripts/feeds install 读的是 feeds update 阶段的旧索引，动态拷入的
+#   新包不在其中，会静默跳过、不建符号链接，因此本脚本一律手动 ln。
+#
+# 脚本分四部分：通用函数 → 始终层 → 模式分流 → common / all 层。
 # ================================================================
 
 set -u
 
+# ---------- 全局配置 ----------
 MODE="${DIY_PLUGINS:-none}"
-PKG_DIR="package/custom"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 echo "=========================================="
 echo "拉取可选插件 (diy-part1.sh): ${MODE}"
 echo "=========================================="
 
+# ================================================================
+# 第一部分：通用函数
+# ================================================================
+
+# 浅克隆仓库；$1=url $2=目标目录 $3=分支（可空则用默认分支）
 clone() {
   local url="$1" dir="$2" br="$3"
   if [ -n "$br" ]; then
@@ -32,9 +43,55 @@ clone() {
   fi
 }
 
-# ---- ttyd 修复：libwebsockets 5.1.0 下启动后立即退出 ----
-# 两套源码 feed 锁定的 packages 提交里 ttyd 仍是 1.7.7-r1，搭配 libwebsockets 5.1.0
-# 时会打印 "Listening on port: 7681" 后立即退出（openwrt/packages#31418），
+# 源码树中是否已存在同名包；同时识别实体目录与 feeds install 建的符号链接
+pkg_present() { find package -maxdepth 6 \( -type d -o -type l \) -name "$1" 2>/dev/null | grep -q .; }
+
+# 【luci feed 模式】拷包进 luci feed 并建符号链接，使其进入 apk 索引
+# $1=含 Makefile 的源目录  $2=包名  $3=feed 内目录（默认 feeds/luci/extra）
+inject_luci_pkg() {
+  local src="$1" name="$2" feed_dir="${3:-feeds/luci/extra}"
+  if [ -f "package/feeds/luci/$name/Makefile" ]; then
+    echo "跳过 $name：luci feed 符号链接已就绪"
+    return 0
+  fi
+  [ -f "$src/Makefile" ] || { echo "::warning::$name 无 Makefile，跳过"; return 0; }
+  mkdir -p "$feed_dir" package/feeds/luci
+  rm -rf "package/custom/$name"   # 清理旧缓存里错误注入的副本，避免同名包重复
+  [ -d "$feed_dir/$name" ] || cp -r "$src" "$feed_dir/$name"
+  ln -sfn "../../../$feed_dir/$name" "package/feeds/luci/$name"
+  echo "✅ $name -> $feed_dir/$name (+ luci feed 符号链接)"
+}
+
+# 【packages feed 模式】拷包进 packages feed 并建符号链接
+# $1=含 Makefile 的源目录  $2=包名  $3=feed 内子目录（如 net）
+inject_packages_pkg() {
+  local src="$1" name="$2" feed_dir="feeds/packages/$3"
+  if [ -d "$feed_dir/$name" ] && [ -e "package/feeds/packages/$name" ]; then
+    echo "跳过 $name：packages feed 目录与符号链接均已就绪"
+    return 0
+  fi
+  [ -f "$src/Makefile" ] || {
+    echo "::warning::$name 源文件缺失，跳过（apk install 可能报 no such package）"
+    return 0
+  }
+  mkdir -p "$feed_dir" package/feeds/packages
+  rm -rf "package/custom/$name"   # 清理旧缓存里错误注入的副本，避免同名包重复
+  [ -d "$feed_dir/$name" ] || cp -r "$src" "$feed_dir/$name"
+  ln -sfn "../../../$feed_dir/$name" "package/feeds/packages/$name"
+  if [ -f "package/feeds/packages/$name/Makefile" ]; then
+    echo "✅ $name: $feed_dir + package 符号链接就绪"
+  else
+    echo "::error::$name 符号链接无效，依赖将缺失"
+  fi
+}
+
+# ================================================================
+# 第二部分：始终层（与 MODE 无关，三档都执行）
+# ================================================================
+
+# ---- 2.1 ttyd 修复：libwebsockets 5.1.0 下启动后立即退出 ----
+# 两套源码 feed 锁定的 packages 提交里 ttyd 仍是 1.7.7-r1，搭配 libwebsockets
+# 5.1.0 时会打印 "Listening on port: 7681" 后立即退出（openwrt/packages#31418），
 # LuCI 终端因此提示连接被拒绝。这里按上游修复补丁并提升 PKG_RELEASE；
 # 若后续 feed 已自带修复则跳过。
 TTYD_FIX_PATCH="$SCRIPT_DIR/scripts/ttyd/110-run-libuv-loop-directly.patch"
@@ -55,76 +112,173 @@ if [ -f "$TTYD_FIX_PATCH" ]; then
   done
 fi
 
-# ---- 主题兜底（与 plugins 模式无关，始终执行）----
-# Argon 主题原本来自第三方 kenzok8 feed；lyq1996 上游 2026-12-08 起删除了该 feed，
-# luci-theme-argon 包消失，固件就没有可用主题。这里检测：
-#   - 源码树/feeds 里有 Argon（ImmortalWrt 源自带）→ 保持 Argon，不动
-#   - 没有 Argon（lyq1996 源）→ 默认拉入 Fluent 主题
-# Fluent 的设置页 fluent-config 内置在主包内（view/fluent-config.js + /etc/config/fluent），
-# 不需要单独包；默认主题切换由 diy-part2.sh 的 uci-defaults 负责。
-mkdir -p "$PKG_DIR"
-has_argon=0
-if find feeds package -maxdepth 6 -type d -name "luci-theme-argon" 2>/dev/null | grep -q .; then
-  has_argon=1
-fi
-
-if [ "$has_argon" -eq 0 ]; then
-  if find package -maxdepth 6 -type d -name "luci-theme-fluent" 2>/dev/null | grep -q .; then
-    echo "跳过 luci-theme-fluent：源码树已存在同名包"
+# ---- 2.2 XxStyle 主题 4 件套（luci feed）----
+# xxosdev/luci-theme-xxstyle v1.3.1，别人 PT1570 固件同款；默认主题切换由
+# diy-part2.sh 的 97-luci-theme-default 负责。
+XXSTYLE_PKGS="luci-theme-xxstyle luci-app-xxstyle xxstyle-data xxstyle-stun"
+XX_FEED_DIR="feeds/luci/xxstyle-suite"
+need_xxstyle=0
+for p in $XXSTYLE_PKGS; do [ -f "package/feeds/luci/$p/Makefile" ] || need_xxstyle=1; done
+if [ "$need_xxstyle" -eq 1 ]; then
+  xxtmp="$(mktemp -d)/xxstyle"
+  if clone "https://github.com/xxosdev/luci-theme-xxstyle" "$xxtmp" "main" && [ -d "$xxtmp/packages" ]; then
+    for p in $XXSTYLE_PKGS; do
+      inject_luci_pkg "$xxtmp/packages/$p" "$p" "$XX_FEED_DIR"
+    done
   else
-    tmp="$(mktemp -d)/fluent"
-    if clone "https://github.com/LazuliKao/luci-theme-fluent" "$tmp" "package" \
-       && [ -f "$tmp/luci-theme-fluent/Makefile" ]; then
-      cp -r "$tmp/luci-theme-fluent" "$PKG_DIR/luci-theme-fluent"
-      echo "✅ 无 Argon，已注入默认主题 luci-theme-fluent（含 fluent-config）-> $PKG_DIR/luci-theme-fluent"
-    else
-      echo "::warning::luci-theme-fluent 拉取失败，固件可能没有可用主题"
-    fi
+    echo "::warning::XxStyle 套件拉取失败，固件将不含 xxstyle 主题"
   fi
 else
-  echo "检测到上游 Argon 主题，保持 Argon 为默认"
+  echo "XxStyle 4 件套 luci feed 符号链接已齐全，跳过拉取"
 fi
 
-# ---- mwan3 nftables 版（dl12345，替代 feed 的 iptables 版）----
-for _pkg in mwan3 luci-app-mwan3; do
-  for _d in $(find package/feeds -maxdepth 3 -name "$_pkg" 2>/dev/null); do
-    if [ -L "$_d" ]; then rm -f "$_d"; else rm -rf "$_d"; fi
-    echo "移除 feed 旧版 $_pkg: $_d"
+# ---- 2.3 IPTV v2 依赖（packages feed）----
+# luci-app-rtl9617c-iptv-v2 在 common.config 始终层勾选，其依赖 msd_lite /
+# rtp2httpd 只存在于 ImmortalWrt 的 packages feed；lyq1996 源锁定的是 OpenWrt
+# 官方 packages（不含这两个包），defconfig 会静默丢弃缺失依赖，直到 apk install
+# 才报 "no such package" 使编译失败。ImmortalWrt 源自带，靠 pkg_present 跳过。
+IPTV_SRC=""
+for p in msd_lite rtp2httpd; do
+  if [ -d "feeds/packages/net/$p" ] && [ -e "package/feeds/packages/$p" ]; then
+    echo "跳过 $p：packages feed 目录与符号链接均已就绪"
+    continue
+  fi
+  # 两个包都在同一上游仓库，只需 clone 一次
+  if [ -z "$IPTV_SRC" ]; then
+    IPTV_SRC="$(mktemp -d)/packages"
+    clone "https://github.com/immortalwrt/packages" "$IPTV_SRC" "master" \
+      || echo "::warning::IPTV 依赖源拉取失败，固件将缺 msd_lite/rtp2httpd"
+  fi
+  src=""
+  for cand in "$IPTV_SRC/net/$p" "$IPTV_SRC/packages/net/$p"; do
+    [ -f "$cand/Makefile" ] && { src="$cand"; break; }
   done
-done
-_tmp_mwan3="$(mktemp -d)/mwan3"
-if clone "https://github.com/dl12345/mwan3" "$_tmp_mwan3" "openwrt-25.12" && [ -f "$_tmp_mwan3/Makefile" ]; then
-  rm -rf "$PKG_DIR/mwan3"
-  cp -r "$_tmp_mwan3" "$PKG_DIR/mwan3"
-  rm -rf "$PKG_DIR/mwan3/.git" "$PKG_DIR/mwan3/.github"
-  echo "✅ mwan3 nftables 版 -> $PKG_DIR/mwan3"
-else
-  echo "::warning::mwan3 nftables 版拉取失败，将回退 feed 版"
-fi
-_tmp_luci_mwan3="$(mktemp -d)/luci-app-mwan3"
-if clone "https://github.com/dl12345/luci-app-mwan3" "$_tmp_luci_mwan3" "openwrt-25.12" && [ -f "$_tmp_luci_mwan3/Makefile" ]; then
-  rm -rf "$PKG_DIR/luci-app-mwan3"
-  cp -r "$_tmp_luci_mwan3" "$PKG_DIR/luci-app-mwan3"
-  rm -rf "$PKG_DIR/luci-app-mwan3/.git" "$PKG_DIR/luci-app-mwan3/.github"
-  echo "✅ luci-app-mwan3 nftables 版 -> $PKG_DIR/luci-app-mwan3"
-else
-  echo "::warning::luci-app-mwan3 nftables 版拉取失败，将回退 feed 版"
-fi
-
-# ---- pon-control Rust 工具链修复：优先 rustup cargo（std 在 rustup 里）----
-for _mk in $(find feeds -maxdepth 4 -path '*rtl9617c-pon-control/Makefile' 2>/dev/null); do
-  sed -i 's|^RTL9617C_CARGO?=.*|RTL9617C_CARGO?=$(HOME)/.cargo/bin/cargo|' "$_mk"
-  echo "pon-control cargo 改走 rustup: $_mk"
+  inject_packages_pkg "$src" "$p" "net"
 done
 
+# ---- 2.4 ZMesh 跨厂商 Mesh 套件（luci + packages feed，始终层）----
+# xxosdev/zmesh：luci-app-zmesh 前端（luci feed）+ zmesh/ 目录下的单 Makefile
+#   定义 zmeshd-ir / zmeshd / zmesh-ctl / zmesh-mod-* 共 10 个包（packages feed）；
+#   luci-app-zmesh 的 LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode +zmeshd +zmesh-ctl，
+#   zmeshd 又 DEPENDS:=+ip-bridge +zmeshd-ir，依赖链上游自带，只需注入这三个目录。
+# xxosdev/zmesh-agent：zmesh-agent 受控端微代理（packages feed），纯 C11 零外部库依赖；
+#   与本机 zmeshd 运行时自动互斥（controller 角色下 agent 退让），可同时编译进固件。
+ZM_LUCI_OK=0
+ZM_PKG_OK=0
+ZM_AGENT_OK=0
+[ -f "package/feeds/luci/luci-app-zmesh/Makefile" ] && ZM_LUCI_OK=1
+[ -f "package/feeds/packages/zmesh/Makefile" ] && ZM_PKG_OK=1
+[ -f "package/feeds/packages/zmesh-agent/Makefile" ] && ZM_AGENT_OK=1
+if [ "$ZM_LUCI_OK" -eq 0 ] || [ "$ZM_PKG_OK" -eq 0 ]; then
+  zmtmp="$(mktemp -d)/zmesh"
+  if clone "https://github.com/xxosdev/zmesh" "$zmtmp" "main"; then
+    inject_luci_pkg "$zmtmp/luci-app-zmesh" "luci-app-zmesh" "feeds/luci/zmesh-suite"
+    inject_packages_pkg "$zmtmp/zmesh" "zmesh" "net"
+  else
+    echo "::warning::zmesh 拉取失败，固件将不含 zmeshd/luci-app-zmesh"
+  fi
+else
+  echo "跳过 zmesh：luci-app-zmesh + zmesh 符号链接已就绪"
+fi
+if [ "$ZM_AGENT_OK" -eq 0 ]; then
+  zamt="$(mktemp -d)/zmesh-agent"
+  if clone "https://github.com/xxosdev/zmesh-agent" "$zamt" "main"; then
+    inject_packages_pkg "$zamt/zmesh-agent" "zmesh-agent" "net"
+  else
+    echo "::warning::zmesh-agent 拉取失败，固件将不含 zmesh-agent"
+  fi
+else
+  echo "跳过 zmesh-agent：zmesh-agent 符号链接已就绪"
+fi
+
+# ================================================================
+# 第三部分：模式分流
+# ================================================================
 if [ "$MODE" = "none" ] || [ -z "$MODE" ]; then
-  echo "未启用可选插件（主题兜底已处理）"
+  echo "none 模式：仅注入 xxstyle 主题套件 + IPTV 依赖 + ZMesh 套件，不拉任何可选插件"
   exit 0
 fi
 
-# name|repo|branch|subdir(可空)
+# ================================================================
+# 第四部分：common / all 层
+# ================================================================
+
+# ---- 4.1 KMS（vlmcsd）—— common / all ----
+# lyq 源的 openwrt feed 不带，从 immortalwrt 官方源补齐前后端。
+# 前端进 luci feed、后端进 packages feed； ImmortalWrt 源自带则跳过。
+case "$MODE" in
+  common|all)
+    if ! pkg_present luci-app-vlmcsd || ! pkg_present vlmcsd; then
+      vltmp="$(mktemp -d)/vlmcsd"
+      if clone "https://github.com/immortalwrt/luci" "$vltmp/luci" "master"; then
+        inject_luci_pkg "$vltmp/luci/applications/luci-app-vlmcsd" luci-app-vlmcsd
+      fi
+      if clone "https://github.com/immortalwrt/packages" "$vltmp/pkgs" "master"; then
+        inject_packages_pkg "$vltmp/pkgs/net/vlmcsd" vlmcsd net
+      fi
+    fi
+    ;;
+esac
+
+# ---- 4.2 lumen —— common / all ----
+# 与 xxstyle 同走 luci feed，不能放 package/custom。
+case "$MODE" in
+  common|all)
+    if [ ! -f "package/feeds/luci/luci-app-lumen/Makefile" ]; then
+      lmtmp="$(mktemp -d)/lumen"
+      if clone "https://github.com/xxosdev/luci-app-lumen" "$lmtmp" "main"; then
+        inject_luci_pkg "$lmtmp" "luci-app-lumen"
+      else
+        echo "::warning::luci-app-lumen 拉取失败，跳过"
+      fi
+    fi
+    ;;
+esac
+
+# ---- 4.2b mwan3 nftables 版（dl12345，替代 feed 的 iptables 版）—— common / all ----
+case "$MODE" in
+  common|all)
+    for _pkg in mwan3 luci-app-mwan3; do
+      for _d in $(find package/feeds -maxdepth 3 -name "$_pkg" 2>/dev/null); do
+        if [ -L "$_d" ]; then rm -f "$_d"; else rm -rf "$_d"; fi
+        echo "移除 feed 旧版 $_pkg: $_d"
+      done
+    done
+    _tmp_mwan3="$(mktemp -d)/mwan3"
+    if clone "https://github.com/dl12345/mwan3" "$_tmp_mwan3" "openwrt-25.12" && [ -f "$_tmp_mwan3/Makefile" ]; then
+      rm -rf feeds/packages/net/mwan3
+      inject_packages_pkg "$_tmp_mwan3" mwan3 net
+    else
+      echo "::warning::mwan3 nftables 版拉取失败"
+    fi
+    _tmp_luci_mwan3="$(mktemp -d)/luci-app-mwan3"
+    if clone "https://github.com/dl12345/luci-app-mwan3" "$_tmp_luci_mwan3" "openwrt-25.12" && [ -f "$_tmp_luci_mwan3/Makefile" ]; then
+      rm -rf feeds/luci/extra/luci-app-mwan3
+      inject_luci_pkg "$_tmp_luci_mwan3" luci-app-mwan3
+    else
+      echo "::warning::luci-app-mwan3 nftables 版拉取失败"
+    fi
+    ;;
+esac
+
+# ---- 4.3 ddns-go —— 仅 all ----
+# xxosdev monorepo，含前端 luci-app-ddns-go + 后端 ddns-go；lyq 源不带，
+# immortalwrt 源自带会跳过。
+if [ "$MODE" = "all" ]; then
+  if ! pkg_present luci-app-ddns-go || ! pkg_present ddns-go; then
+    ddtmp="$(mktemp -d)/ddnsgo"
+    if clone "https://github.com/xxosdev/luci-app-ddns-go" "$ddtmp" "main"; then
+      inject_luci_pkg "$ddtmp/luci-app-ddns-go" luci-app-ddns-go
+      inject_packages_pkg "$ddtmp/ddns-go" ddns-go net
+    else
+      echo "::warning::ddns-go 拉取失败，跳过"
+    fi
+  fi
+fi
+
+# ---- 4.4 插件清单：名称|仓库|分支|子目录（可空）----
+# all 模式全量启用；common 模式只拉 lucky；自定义包名模式只拉显式列出的包。
 PLUGINS="
-luci-app-passwall|https://github.com/Openwrt-Passwall/openwrt-passwall|main|luci-app-passwall
 luci-app-openclash|https://github.com/vernesong/OpenClash|master|luci-app-openclash
 luci-app-mosdns|https://github.com/sbwml/luci-app-mosdns|v5|luci-app-mosdns
 luci-app-smartdns|https://github.com/pymumu/luci-app-smartdns|master|
@@ -135,36 +289,28 @@ luci-app-owq-wol|https://github.com/isalikai/luci-app-owq-wol|main|
 luci-app-watchdog|https://github.com/sirpdboy/luci-app-watchdog|main|luci-app-watchdog
 luci-app-taskplan|https://github.com/sirpdboy/luci-app-taskplan|main|luci-app-taskplan
 luci-app-easytier|https://github.com/EasyTier/luci-app-easytier|main|luci-app-easytier
-luci-theme-fluent|https://github.com/LazuliKao/luci-theme-fluent|package|luci-theme-fluent
 luci-app-nikki|https://github.com/nikkinikki-org/OpenWrt-nikki|main|luci-app-nikki
 "
 
 case "$MODE" in
-  common)
-    ENABLED="luci-app-passwall luci-app-smartdns luci-app-mosdns luci-app-taskplan luci-app-nikki luci-theme-fluent" ;;
-  all)
-    ENABLED=$(printf '%s\n' "$PLUGINS" | cut -d'|' -f1 | tr '\n' ' ') ;;
-  *)
-    ENABLED="$MODE" ;;
+  common) ENABLED="luci-app-lucky luci-app-nikki luci-app-tailscale" ;;
+  all)    ENABLED=$(printf '%s\n' "$PLUGINS" | cut -d'|' -f1 | tr '\n' ' ') ;;
+  *)      ENABLED="$MODE" ;;   # 自定义包名模式
 esac
 
-mkdir -p "$PKG_DIR"
-
+# 插件表全是 luci-app-* 前端，统一注入 luci feed（源码树已有同名包则 inject 内部跳过）
 add_plugin() {
   local name="$1" url="$2" br="$3" sub="$4"
-
-  if find package -maxdepth 5 -type d -name "$name" 2>/dev/null | grep -q .; then
+  if [ -f "package/feeds/luci/$name/Makefile" ] || pkg_present "$name"; then
     echo "跳过 $name：源码树已存在同名包"
     return 0
   fi
-
   local tmp src=""
   tmp="$(mktemp -d)/src"
   if ! clone "$url" "$tmp" "$br"; then
     echo "::warning::$name 拉取失败，跳过"
     return 0
   fi
-
   if [ -n "$sub" ] && [ -f "$tmp/$sub/Makefile" ]; then
     src="$tmp/$sub"
   elif [ -f "$tmp/$name/Makefile" ]; then
@@ -172,15 +318,11 @@ add_plugin() {
   elif [ -f "$tmp/Makefile" ]; then
     src="$tmp"
   fi
-
   if [ -z "$src" ]; then
     echo "::warning::$name 未找到 Makefile，跳过"
     return 0
   fi
-
-  rm -rf "$PKG_DIR/$name"
-  cp -r "$src" "$PKG_DIR/$name"
-  echo "✅ $name -> $PKG_DIR/$name"
+  inject_luci_pkg "$src" "$name"
 }
 
 while IFS='|' read -r name url br sub; do
@@ -192,45 +334,37 @@ done <<EOF
 $PLUGINS
 EOF
 
-# lucky 编译链：前端 LUCI_DEPENDS:=+lucky，后端 lucky 同仓库同版本，需一并拷入
+# ---- 4.5 monorepo 后端依赖（packages feed）----
+# 这几个前端的 LUCI_DEPENDS 指向同仓库的后端包，需一并注入。
+# lucky：前端 LUCI_DEPENDS:=+lucky
 case " $ENABLED " in
   *" luci-app-lucky "*)
     tmp="$(mktemp -d)/lucky"
     if clone https://github.com/sirpdboy/luci-app-lucky "$tmp" main \
-       && [ -f "$tmp/lucky/Makefile" ] \
-       && ! find -L package -maxdepth 5 -type d -name lucky 2>/dev/null | grep -q .; then
-      cp -r "$tmp/lucky" "$PKG_DIR/lucky"
-      echo "✅ lucky 后端 -> $PKG_DIR/lucky"
+       && [ -f "$tmp/lucky/Makefile" ]; then
+      inject_packages_pkg "$tmp/lucky" lucky net
     fi
     ;;
 esac
 
-# watchdog 是 monorepo：前端依赖 watchdog 本体，两个包都要拷
+# watchdog：前端依赖 watchdog 本体
 case " $ENABLED " in
   *" luci-app-watchdog "*)
     tmp="$(mktemp -d)/wd"
     if clone https://github.com/sirpdboy/luci-app-watchdog "$tmp" main \
        && [ -f "$tmp/watchdog/Makefile" ]; then
-      rm -rf "$PKG_DIR/watchdog"
-      cp -r "$tmp/watchdog" "$PKG_DIR/"
-      echo "✅ watchdog 后端 -> $PKG_DIR/watchdog"
+      inject_packages_pkg "$tmp/watchdog" watchdog net
     fi
     ;;
 esac
 
-# nikki 是 monorepo：luci-app-nikki 依赖 nikki，nikki 依赖 mihomo 虚拟包
-# 需把 nikki 核心与 mihomo-meta 一并拷进 package/custom（meta 版提供 mihomo）
+# nikki：luci-app-nikki -> nikki -> mihomo 虚拟包，需 nikki 核心 + mihomo-meta
 case " $ENABLED " in
   *" luci-app-nikki "*)
     tmp="$(mktemp -d)/nikki"
     if clone https://github.com/nikkinikki-org/OpenWrt-nikki "$tmp" main; then
       for p in nikki mihomo-meta; do
-        if [ -f "$tmp/$p/Makefile" ] && [ ! -d "$PKG_DIR/$p" ]; then
-          cp -r "$tmp/$p" "$PKG_DIR/$p"
-          echo "✅ $p -> $PKG_DIR/$p"
-        elif [ -d "$PKG_DIR/$p" ]; then
-          echo "跳过 $p：$PKG_DIR/$p 已存在"
-        fi
+        inject_packages_pkg "$tmp/$p" "$p" net
       done
     else
       echo "::warning::nikki 依赖包拉取失败，luci-app-nikki 可能编译失败"
