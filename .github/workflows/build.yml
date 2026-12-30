@@ -85,7 +85,7 @@ on:
         default: auto
         type: string
       plugins:
-        description: "可选插件（拉到 package/custom；需在 config 里 =y 才会编译）"
+        description: "插件档位：none=仅始终层(含xxstyle主题)；common=+upnp/kms/samba/ttyd/wol/lumen/lucky；all=全部插件"
         required: false
         default: none
         type: choice
@@ -101,6 +101,19 @@ on:
         options:
           - firmware
           - toolchain-only
+      max_parallel:
+        description: "并行机型任务数（同时编译几个机型；数值越大越占资源，定时触发默认 3）"
+        required: false
+        default: "3"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+          - "10"
       ignore_cache:
         description: "忽略缓存强制重编"
         required: false
@@ -216,7 +229,8 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 3
+      # 用户可选并行机型任务数；定时触发时 inputs 为空，兜底 3
+      max-parallel: ${{ fromJSON(inputs.max_parallel || '3') }}
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout
@@ -225,6 +239,7 @@ jobs:
       - name: Resolve source and ref
         run: |
           set -euo pipefail
+          echo "并行机型任务上限: ${{ inputs.max_parallel || '3' }}"
           case "$SOURCE" in
             crysister/*)
               REPO_URL="https://github.com/crysister/rtl9617c-immortalwrt.git"
@@ -287,6 +302,30 @@ jobs:
           fi
           echo "Rust target 就绪: $TARGET ($SYSROOT)"
 
+          # pon-control 的 Makefile 用 wildcard 优先选 staging_dir/host/bin/cargo
+          # （OpenWrt 自举 rustc，其 sysroot 无 target std）。上面 rustup target add
+          # 装到的是 runner 这套 rustc，路径不同，编译就报 E0463 can't find crate
+          # for core（rustup 答 up to date 也没用）。
+          # 显式把 runner 的 cargo 传给 make（Makefile 用 ?= 定义，环境变量可覆盖），
+          # 并禁止拉 rust/host，确保全程用同一套已装好 target 的工具链。
+          CARGO_BIN=$(command -v cargo 2>/dev/null || true)
+          if [ -z "$CARGO_BIN" ] && [ -x "$(dirname "$RUSTUP_BIN")/cargo" ]; then
+            CARGO_BIN="$(dirname "$RUSTUP_BIN")/cargo"
+          fi
+          if [ -z "$CARGO_BIN" ]; then
+            echo "::error::未找到 cargo，rtl9617c-pon-control 将无法编译"
+            exit 1
+          fi
+          CARGO_DIR=$(dirname "$CARGO_BIN")
+          CARGO_SYSROOT=$("$CARGO_DIR/rustc" --print sysroot 2>/dev/null || true)
+          if [ ! -d "$CARGO_SYSROOT/lib/rustlib/$TARGET/lib" ]; then
+            echo "::error::cargo 配套 rustc 的 sysroot 缺 target（$CARGO_SYSROOT），pon-control 会编译失败"
+            exit 1
+          fi
+          echo "RTL9617C_CARGO=$CARGO_BIN" >> "$GITHUB_ENV"
+          echo "RTL9617C_USE_HOST_RUST=0" >> "$GITHUB_ENV"
+          echo "pon-control 工具链已固定: $CARGO_BIN (sysroot=$CARGO_SYSROOT)"
+
       - name: Clone upstream source
         run: |
           set -euo pipefail
@@ -301,15 +340,15 @@ jobs:
 
       - name: Compute cache keys
         id: cache-key
-        env:
-          MATRIX_KEY: ${{ matrix.key }}
         run: |
           set -euo pipefail
           cd "$CACHE_ROOT"
           SAFE_REF=$(printf '%s' "$UPSTREAM_REF" | tr -c 'A-Za-z0-9._-' '-')
           COMMIT=$(git rev-parse --short HEAD)
           TC_KEY="rtl9617c-tc-${SOURCE_SLUG}-${SAFE_REF}-${COMMIT}"
-          CC_KEY="rtl9617c-cc-${SOURCE_SLUG}-${SAFE_REF}.${MATRIX_KEY}"
+          # ccache 按源码+分支共享，不按机型拆分；不同机型共用同一份缓存，
+          # 每次运行仍用 run_id.attempt 生成唯一保存 key。
+          CC_KEY="rtl9617c-cc-${SOURCE_SLUG}-${SAFE_REF}"
           echo "tc-key=${TC_KEY}" >> "$GITHUB_OUTPUT"
           echo "tc-restore=rtl9617c-tc-${SOURCE_SLUG}-${SAFE_REF}-" >> "$GITHUB_OUTPUT"
           echo "cc-key=${CC_KEY}" >> "$GITHUB_OUTPUT"
@@ -350,25 +389,59 @@ jobs:
           restore-keys: ${{ steps.cache-key.outputs.dl-restore }}
           path: ${{ env.CACHE_ROOT }}/dl
 
+      # 恢复后让 make 认账：刷新非 target 的 stamp、写 tmp/.build，并按
+      # 工具链指纹决定 compile 戳去留。漏这步 make 会重编工具链，日志却
+      # 显示 Cache restored —— 假命中。脚本比对缓存指纹与当前源码：一致就
+      # 保留戳跳过重编（即使前缀回退命中旧 commit）；变化才删戳重编。
+      # 脚本输出的 need_rebuild 供下面下载/重编步骤判断是否真的需要编译。
       - name: Prepare restored cache
+        id: cache-prep
         if: ${{ steps.tc-restore.outputs.cache-matched-key != '' || steps.cc-restore.outputs.cache-matched-key != '' }}
+        env:
+          # 精确命中 = 这份工具链缓存就是当前提交编的；前缀回退不算。
+          # 仅当缓存里没有指纹文件（旧缓存）时才会用到这个值。
+          CACHE_EXACT: ${{ steps.tc-restore.outputs.cache-hit == 'true' && 'true' || 'false' }}
         run: |
-          cd "$CACHE_ROOT"
-          mkdir -p tmp
-          echo 1 > tmp/.build
-          # 每次 job 重新 clone 源码后，源码 mtime 比缓存里的 stamp 新，
-          # 完整 make 会据此判定 tools/toolchain 过期并重编；刷新 stamp 时间以跳过。
-          find staging_dir -path '*/stamp/*' -type f -exec touch {} + 2>/dev/null || true
-          touch staging_dir/.prepared staging_dir/host/.prereq-build tmp/.build 2>/dev/null || true
-          echo "工具链缓存来源: ${{ steps.tc-restore.outputs.cache-matched-key }}"
+          echo "工具链缓存来源: ${{ steps.tc-restore.outputs.cache-matched-key }} (精确命中: ${CACHE_EXACT})"
           echo "ccache 缓存来源: ${{ steps.cc-restore.outputs.cache-matched-key }}"
-          echo "已刷新的 stamp 数量: $(find staging_dir -path '*/stamp/*' -type f 2>/dev/null | wc -l)"
+          bash "$GITHUB_WORKSPACE/scripts/cache-stamps.sh" prepare "$CACHE_ROOT"
 
       - name: Update & install feeds
         run: |
           cd "$CACHE_ROOT"
+          # passwall2 及其核心（xray-core / sing-box / geoview 等）由独立 feed 提供
+          cat > feeds.tmp <<'EOF'
+          src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
+          src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main
+          EOF
+          cat feeds.conf.default >> feeds.tmp
+          mv feeds.tmp feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      # 兜底：旧 packages 把 rust 的 llvm.download-ci-llvm 设为 true，bootstrap
+      # 会去拉已删除的预编译 LLVM（404）。两套上游当前锁定的 packages 已自带
+      # false（ImmortalWrt 12-18 起还加 --ci false），这里只在仍为 true 时才改，
+      # 不再对已修复的版本误报 patched。
+      - name: Fix rust host build (disable CI LLVM download)
+        run: |
+          set -euo pipefail
+          cd "$CACHE_ROOT"
+          found=0
+          patched=0
+          while IFS= read -r mk; do
+            found=1
+            if grep -q 'llvm\.download-ci-llvm=true' "$mk"; then
+              sed -i 's/llvm\.download-ci-llvm=true/llvm.download-ci-llvm=false/g' "$mk"
+              patched=$((patched + 1))
+              echo "patched: $mk -> download-ci-llvm=false"
+            fi
+          done < <(find feeds package -path '*/lang/rust/Makefile' -type f 2>/dev/null)
+          if [ "$found" = "0" ]; then
+            echo "::warning::未找到 rust Makefile，跳过（本次可能不需要 rust）"
+          elif [ "$patched" -eq 0 ]; then
+            echo "上游已自带 llvm.download-ci-llvm=false，无需补丁"
+          fi
 
       - name: Pull optional plugins (diy-part1.sh)
         env:
@@ -380,8 +453,9 @@ jobs:
       - name: Load configuration
         env:
           PROFILE: ${{ matrix.profile }}
+          PLUGINS: ${{ inputs.plugins || 'none' }}
         run: |
-          bash scripts/prepare-config.sh "$PROFILE"
+          bash scripts/prepare-config.sh "$PROFILE" "$PLUGINS"
 
       - name: Apply defaults (diy-part2.sh)
         env:
@@ -395,9 +469,16 @@ jobs:
           cd "$CACHE_ROOT"
           bash "$GITHUB_WORKSPACE/scripts/defconfig.sh" "$PWD"
 
+      # 注意：cache-hit 仅在精确 key（含上游 commit）命中时才为 true。上游每次新提交
+      # 都会让精确 key 失配，只能靠 restore-keys 前缀回退命中旧缓存——此时 cache-hit
+      # 为 false 但 cache-matched-key 非空。若用 cache-hit 判断，就会在缓存已恢复的情况下
+      # 每次都白编一遍 tools/toolchain。因此改用 cache-matched-key 判断是否恢复到了缓存。
+      # need_rebuild=true 表示缓存虽恢复但工具链指纹对不上（上游改了
+      # tools/toolchain），此时也必须走下载/重编，不能只靠旧缓存。
       - name: Download toolchain sources
         if: >-
-          ${{ env.IGNORE_CACHE == 'true' || steps.tc-restore.outputs.cache-hit != 'true' }}
+          ${{ env.IGNORE_CACHE == 'true' || steps.tc-restore.outputs.cache-matched-key == '' ||
+              steps.cache-prep.outputs.need_rebuild == 'true' }}
         run: |
           cd "$CACHE_ROOT"
           for i in 1 2 3; do
@@ -414,12 +495,19 @@ jobs:
       - name: Build tools & toolchain
         id: toolchain
         if: >-
-          ${{ env.IGNORE_CACHE == 'true' || steps.tc-restore.outputs.cache-hit != 'true' }}
+          ${{ env.IGNORE_CACHE == 'true' || steps.tc-restore.outputs.cache-matched-key == '' ||
+              steps.cache-prep.outputs.need_rebuild == 'true' }}
         run: |
           cd "$CACHE_ROOT"
           make tools/install -j"$(nproc)" || make tools/install -j1 V=s
           make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s
           mkdir -p tmp && echo 1 > tmp/.build
+          # 写下这份工具链对应的源码指纹：后续即使前缀回退命中旧缓存，
+          # 只要 tools/toolchain 构建输入没变就能凭它安全跳过重编。
+          bash "$GITHUB_WORKSPACE/scripts/cache-stamps.sh" fingerprint "$CACHE_ROOT"
+          # 立刻冻一次 build_dir 的 host 戳：后面固件编译最长数小时，
+          # 中途超时被 cancel 就攒不到 target 阶段带出的 hostpkg 戳了。
+          bash "$GITHUB_WORKSPACE/scripts/cache-stamps.sh" freeze "$CACHE_ROOT" || true
 
       - name: Save toolchain cache
         if: >-
@@ -450,6 +538,29 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.dl-key }}
           path: ${{ env.CACHE_ROOT }}/dl
+
+      # ccache 补装：缓存命中时 tools/install 被跳过，若那份旧缓存没编过
+      # ccache host 工具，CONFIG_CCACHE=y 下 rules.mk 的 TARGET_CC 会 Error 127。
+      # 检测到缺失就补编，补编失败则自动关掉 ccache，保证固件编译不被卡死。
+      - name: Setup ccache (opt-in)
+        if: ${{ env.BUILD_SCOPE != 'toolchain-only' }}
+        run: |
+          cd "$CACHE_ROOT"
+          if grep -q '^CONFIG_CCACHE=y' .config; then
+            if [ -x staging_dir/host/bin/ccache ]; then
+              echo "ccache 就绪: $(staging_dir/host/bin/ccache --version | head -1)"
+              exit 0
+            fi
+            echo "::warning::缓存里缺 ccache host 工具，尝试补装 tools/ccache ..."
+            if make tools/ccache/install -j"$(nproc)"; then
+              echo "ccache 补装成功: $(staging_dir/host/bin/ccache --version | head -1)"
+            else
+              echo "::warning::tools/ccache 补装失败，关闭 ccache 继续编译（本次无 C 缓存加速）"
+              sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
+            fi
+          else
+            echo "ccache 未在 .config 启用，跳过"
+          fi
 
       - name: Compile firmware
         id: compile
@@ -491,7 +602,7 @@ jobs:
           fi
 
           # 必须真正产出 sysupgrade.itb 才算成功；仅有 buildinfo 文件是编译失败
-          FIRMWARE_DIR=bin/targets/rtl9617c/generic
+          FIRMWARE_DIR=bin/targets/taurus/generic
           ITB_COUNT=$(find "$FIRMWARE_DIR" -maxdepth 1 -name '*.itb' -type f 2>/dev/null | wc -l)
           if [ "$ITB_COUNT" -lt 1 ]; then
             echo "::group::失败定位"
@@ -530,7 +641,7 @@ jobs:
         id: organize
         if: ${{ steps.compile.outputs.status == 'success' }}
         run: |
-          cd "$CACHE_ROOT/bin/targets/rtl9617c/generic"
+          cd "$CACHE_ROOT/bin/targets/taurus/generic"
           rm -rf packages
           echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"
